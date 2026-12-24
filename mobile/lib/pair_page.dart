@@ -64,13 +64,14 @@ class _PairPageState extends State<PairPage> {
   }
 
   void _manualConnect() {
-    final text = _manualController.text.trim();
+    var text = _manualController.text.trim();
     if (text.isEmpty) return;
-    final wsUri = wsUriFromPairUrl(text) ??
-        Uri.tryParse(text.replaceAll(RegExp(r'^http'), 'ws'));
+    if (!text.contains('://')) text = 'http://$text';
+    // 必须包含 token：不再回退到宽松的 Uri.tryParse（否则会连一个缺 token 的地址）
+    final wsUri = wsUriFromPairUrl(text);
     if (wsUri == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('地址格式不正确')),
+        const SnackBar(content: Text('地址格式不正确：需要「主机:端口/scan?token=…」')),
       );
       return;
     }

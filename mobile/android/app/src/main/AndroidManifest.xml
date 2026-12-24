@@ -2,6 +2,8 @@
     <!-- 蓝牙 HID 键盘模式（C 方案）。手机仅做键盘外设，不做扫描定位，
          故不申请 BLUETOOTH_SCAN；无蓝牙的设备也能装（required=false）。 -->
     <uses-feature android:name="android.hardware.bluetooth" android:required="false" />
+    <!-- 网络模式通过局域网 WebSocket 连电脑中转服务（ws://），需显式声明联网权限 -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
@@ -9,7 +11,8 @@
     <application
         android:label="scan_relay"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:usesCleartextTraffic="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

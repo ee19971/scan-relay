@@ -18,7 +18,9 @@ const state = {
   mode: "stream", // stream | form
   pptBoxBySlide: {}, // PPT: slideId -> 复用的文本框 shape id（比按名字找可靠）
   stream: { sheetName: null, row: null, col: null, count: 0, lastValue: "", lastTime: 0 },
-  form: { sheetName: null, row: null, fields: [] }, // fields: [{name, col(数字索引)}]
+  form: { sheetName: null, row: null, fields: [], lastKey: "", lastTime: 0 }, // fields: [{name, col(数字索引)}]
+  multiWindow: false, // 设置项：多窗口同时写入（默认关闭）
+  windowActive: false, // 当前窗口在单窗口模式下是否接收数据
 };
 
 const $ = (id) => document.getElementById(id);
@@ -263,6 +265,9 @@ function applyAnchor(sheetName, row, col, logIt = true) {
 
 async function pollActiveCell() {
   if (typeof Excel === "undefined" || !Excel.run) return;
+  // 页面隐藏或服务未连接时暂停轮询，避免无意义的 Excel.run 占用资源
+  if (document.hidden) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
   try {
     const pos = await getActiveCellPos();
     applyAnchor(pos.sheetName, pos.row, pos.col);
@@ -285,13 +290,17 @@ async function startAutoTracking() {
 }
 
 // ---------------------------------------------------------------- 连接管理
-async function fetchPairInfo() {
-  const res = await fetch(RELAY_PAIR_URL);
+async function fetchPairInfo(reuseToken) {
+  const url = reuseToken
+    ? `${RELAY_PAIR_URL}?reuse=${encodeURIComponent(reuseToken)}`
+    : RELAY_PAIR_URL;
+  const res = await fetch(url);
   if (!res.ok) throw new Error("配对接口请求失败 " + res.status);
   return res.json();
 }
 
-async function connect(token) {
+async function connect(token, opts = {}) {
+  const claimOnOpen = !!opts.claim;
   // 只关闭旧 socket，不重置界面（qrBox 等 UI 状态由调用方控制，
   // 断开按钮走 disconnect()，此处不能复用，否则会把刚显示的二维码藏回去）
   if (state.ws) {
@@ -300,15 +309,20 @@ async function connect(token) {
     state.ws = null;
   }
   state.token = token;
+  state.windowActive = false;
   setStatus("connecting", "连接中…");
   const wsOrigin = location.origin.replace(/^http/, "ws");
   const ws = new WebSocket(`${wsOrigin}/relay/ws?token=${encodeURIComponent(token)}&role=addin`);
   state.ws = ws;
 
   ws.onopen = async () => {
+    if (state.ws !== ws) return;
     setStatus("connected", "已连接");
     await storageSet("scanrelay_token", token);
-    log("已连接中转服务，token=" + token);
+    log("已连接中转服务");
+    // 同步本窗口设置；若本窗口刚生成配对码，则声明自己为唯一接收窗口
+    ws.send(JSON.stringify({ type: "window_settings", multi_window: state.multiWindow }));
+    if (claimOnOpen && state.ws === ws) ws.send(JSON.stringify({ type: "claim_active" }));
   };
   ws.onmessage = (ev) => {
     let msg;
@@ -318,6 +332,8 @@ async function connect(token) {
   ws.onclose = () => {
     if (state.ws === ws) {
       state.ws = null;
+      state.windowActive = false;
+      updateWindowRoleHint();
       setStatus("", "已断开");
       log("连接已断开");
     }
@@ -336,6 +352,8 @@ function disconnect(clearToken = true) {
     storageSet("scanrelay_token", "");
   }
   setStatus("", "未连接");
+  state.windowActive = false;
+  updateWindowRoleHint();
   $("qrBox").hidden = true;
   $("btnDisconnect").disabled = true;
   $("phoneCount").textContent = "";
@@ -365,6 +383,21 @@ function handleMessage(msg) {
       break;
     case "form_config":
       log("已收到表单配置（来自其他加载项窗口）");
+      break;
+    case "ping":
+      // 服务端应用层心跳：必须回 pong，否则 60 秒后会被当作半开连接清理
+      if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+        state.ws.send(JSON.stringify({ type: "pong" }));
+      }
+      break;
+    case "addin_state":
+      state.windowActive = !!msg.active;
+      if (msg.multi_window !== undefined) {
+        state.multiWindow = !!msg.multi_window;
+        const chk = $("chkMultiWindow");
+        if (chk) chk.checked = state.multiWindow;
+      }
+      updateWindowRoleHint();
       break;
     case "error":
       log("服务端错误: " + msg.message);
@@ -425,6 +458,15 @@ async function onFormSubmit(fields) {
     log("⚠ 未定位起点，请在表格中点选一个单元格");
     return;
   }
+  // 1.5 秒内相同内容的提交视为重复（手机端网络重试/误触），避免一次提交写两行
+  const key = JSON.stringify(fields);
+  const now = Date.now();
+  if (key === f.lastKey && now - f.lastTime < 1500) {
+    log("⏭ 重复表单提交已跳过");
+    return;
+  }
+  f.lastKey = key;
+  f.lastTime = now;
   const pairs = f.fields
     .filter((x) => fields[x.name] !== undefined)
     .map((x) => ({ col: x.col, name: x.name, value: fields[x.name] }));
@@ -450,7 +492,9 @@ async function onFormSubmit(fields) {
 // ---------------------------------------------------------------- 配对 UI
 async function showPairQR() {
   try {
-    const info = await fetchPairInfo();
+    // 已有会话 token 时复用同一会话：多个窗口共用配对时会进入同一 session
+    const reuse = state.token || (await storageGet("scanrelay_token"));
+    const info = await fetchPairInfo(reuse || null);
     // 用 data URL 渲染成 <img>（WebView2 对 canvas 偶有渲染问题，img 更可靠）
     const dataUrl = await QRCode.toDataURL(info.page_url, { width: 180, margin: 2 });
     $("qrImg").src = dataUrl;
@@ -466,7 +510,8 @@ async function showPairQR() {
         others.map((ip) => `http://${ip}:8765/scan?token=${info.token}`).join("  或  ");
     }
     log(`配对码已生成（图片 ${dataUrl.length > 100 ? "正常" : "异常，长度 " + dataUrl.length}）`);
-    connect(info.token);
+    // 关闭多窗口模式时，生成配对码的这个窗口成为唯一接收扫码数据的窗口
+    connect(info.token, { claim: true });
   } catch (e) {
     log("⚠ 生成配对码失败: " + e.message + "（请确认中转服务已启动）");
   }
@@ -515,6 +560,13 @@ function bindEvents() {
   $("btnPair").onclick = showPairQR;
   $("btnDisconnect").onclick = () => { disconnect(); log("已手动断开"); };
   $("btnClearLog").onclick = () => { $("log").innerHTML = ""; };
+  $("chkMultiWindow").onchange = () => {
+    state.multiWindow = $("chkMultiWindow").checked;
+    storageSet("scanrelay_multi_window", state.multiWindow ? "1" : "0");
+    sendWindowSettings();
+    updateWindowRoleHint();
+    log(state.multiWindow ? "设置已更新：多窗口同时写入（开启）" : "设置已更新：仅活动窗口写入（关闭）");
+  };
 
   // 模式切换
   $("tabStream").onclick = () => switchTab("stream");
@@ -591,8 +643,42 @@ function initTaskpane() {
   renderFields();
   $("serverHint").textContent = `中转服务地址: ${location.origin}/relay（需先启动中转服务）`;
   applyHostUi();
-  restoreToken();
+  // 先读取持久化设置，再恢复会话，确保连接建立时发送的是用户保存的多窗口选项
+  (async () => {
+    await loadSettings();
+    restoreToken();
+  })();
   startServerWatch();
+}
+
+async function loadSettings() {
+  try {
+    const saved = await storageGet("scanrelay_multi_window");
+    state.multiWindow = saved === "1" || saved === "true";
+  } catch (e) { /* 读取失败按默认关闭处理 */ }
+  const chk = $("chkMultiWindow");
+  if (chk) chk.checked = state.multiWindow;
+  updateWindowRoleHint();
+}
+
+function sendWindowSettings() {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify({ type: "window_settings", multi_window: state.multiWindow }));
+  }
+}
+
+function updateWindowRoleHint() {
+  const el = $("windowRoleHint");
+  if (!el) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    el.textContent = "";
+  } else if (state.multiWindow) {
+    el.textContent = "当前模式：多窗口同时写入（所有已连接窗口都会收到扫码数据）";
+  } else if (state.windowActive) {
+    el.textContent = "当前模式：仅本窗口接收扫码数据";
+  } else {
+    el.textContent = "当前模式：另一窗口正在接收扫码数据，本窗口不会写入";
+  }
 }
 
 // 按宿主适配 UI —— 幂等：宿主没变就什么都不做。

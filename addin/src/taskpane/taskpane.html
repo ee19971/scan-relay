@@ -56,6 +56,8 @@
     }
     #log div { border-bottom: 1px solid #f0f0f0; padding: 2px 0; }
     .hint { color: #777; font-size: 12px; margin: 4px 0 0; }
+    .checkRow { display: flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 600; }
+    .checkRow input[type=checkbox] { margin: 0; cursor: pointer; }
     .count { font-weight: bold; color: #1f77bb; }
     #serverCard { border-color: #e8c07a; background: #fffdf5; }
     #serverCard .srvTitle { font-weight: bold; color: #9a6b00; }
@@ -89,6 +91,17 @@
       <p class="hint">用手机 App 扫描此码完成配对（手机与电脑需在同一局域网）</p>
     </div>
     <p class="hint" id="serverHint"></p>
+  </div>
+
+  <!-- 设置 -->
+  <div class="card" id="settingsCard">
+    <h2>设置</h2>
+    <label class="checkRow">
+      <input type="checkbox" id="chkMultiWindow" />
+      <span>多窗口同时写入</span>
+    </label>
+    <p class="hint">关闭（默认）：同一配对会话只让当前活动窗口写入，避免多个 Office 窗口重复写入；开启后，多个已连接窗口会同时写入扫码/表单数据。</p>
+    <p class="hint" id="windowRoleHint"></p>
   </div>
 
   <!-- 模式切换 -->

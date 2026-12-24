@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -38,6 +39,42 @@ ADDIN_DIST = Path(__file__).resolve().parent.parent / "addin" / "dist"
 app = FastAPI(title="Scan-Relay")
 
 
+def _private_ipv4(ip: str) -> bool:
+    try:
+        addr = ipaddress.IPv4Address(ip)
+    except ValueError:
+        return False
+    return addr.is_private and not addr.is_loopback and not addr.is_link_local
+
+
+_VIRTUAL_IFACE_HINTS = (
+    "vethernet", "hyper-v", "wsl", "docker", "vmware", "virtualbox", "vbox",
+    "loopback", "tailscale", "zerotier", "wireguard", "tun", "tap", "npcap",
+    "bluetooth", "mihomo", "clash",
+)
+
+
+def _physical_ipv4s() -> list[str]:
+    """通过 psutil（若已安装）枚举物理网卡的私有 IPv4，排除常见虚拟网卡。"""
+    ips: list[str] = []
+    try:
+        import psutil  # type: ignore
+
+        stats = psutil.net_if_stats()
+        for name, addrs in psutil.net_if_addrs().items():
+            lname = name.lower()
+            if any(hint in lname for hint in _VIRTUAL_IFACE_HINTS):
+                continue
+            if name in stats and not stats[name].isup:
+                continue
+            for addr in addrs:
+                if addr.family == socket.AF_INET and _private_ipv4(addr.address):
+                    ips.append(addr.address)
+    except Exception:  # noqa: BLE001
+        pass
+    return ips
+
+
 def detect_lan_ip() -> str:
     """自动探测本机局域网 IP（对外地址覆盖环境变量 RELAY_HOST）。"""
     override = os.environ.get("RELAY_HOST")
@@ -48,7 +85,9 @@ def detect_lan_ip() -> str:
         s.connect(("8.8.8.8", 80))
         return s.getsockname()[0]
     except OSError:
-        return "127.0.0.1"
+        # 无默认路由（纯局域网/USB 共享）时退回到物理网卡的私有地址
+        physical = _physical_ipv4s()
+        return physical[0] if physical else "127.0.0.1"
     finally:
         s.close()
 
@@ -58,32 +97,50 @@ def detect_lan_ips() -> list[str]:
 
     多网卡场景（局域网 + USB网络共享 + 虚拟网卡并存）时，手机不一定能走
     默认路由到达电脑，因此把所有可达地址都交给客户端展示/兜底。
+    优先使用物理网卡（psutil），并过滤 Hyper-V/WSL/Docker 等虚拟网卡地址。
     """
     override = os.environ.get("RELAY_HOST")
     if override:
         return [override]
+
+    ordered: dict[str, None] = {}
+
+    def add(ip: str) -> None:
+        if not ip or ip.startswith(("127.", "169.254.", "0.")):
+            return
+        ordered[ip] = None
+
     primary = detect_lan_ip()
-    found: dict[str, None] = {}  # 保序去重
     if primary not in ("127.0.0.1", "0.0.0.0"):
-        found[primary] = None
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip.startswith(("127.", "169.254.", "0.")):
-                continue
-            found[ip] = None
-    except OSError:
-        pass
-    return list(found)
+        add(primary)
+
+    physical = _physical_ipv4s()
+    for ip in physical:
+        add(ip)
+
+    # 没拿到物理网卡信息（如未安装 psutil）时才退回主机名解析
+    if not physical:
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                add(info[4][0])
+        except OSError:
+            pass
+    return list(ordered)
 
 
 class Session:
+    IDLE_TTL = 300.0  # 空会话（从未连上或刚断开）保留多久后回收，单位秒
+    MAX_SESSIONS = 200  # 会话总量上限，防止 /pair 被刷爆内存
+
     def __init__(self, token: str) -> None:
         self.token = token
         self.addins: set[WebSocket] = set()
         self.phones: set[WebSocket] = set()
         self.config: dict[str, Any] | None = None  # 加载项下发的表单/模式配置
         self.lock = asyncio.Lock()
+        self.multi_window = False  # True: 同会话内多个加载项窗口都接收扫码结果
+        self.active_addin: WebSocket | None = None  # 单窗口模式下的接收窗口
+        self.last_seen = time.monotonic()
 
     @property
     def phone_count(self) -> int:
@@ -91,6 +148,55 @@ class Session:
 
 
 SESSIONS: dict[str, Session] = {}
+
+
+def _cleanup_sessions(now: float | None = None) -> None:
+    """回收空置会话；/pair 创建的会话若从未有客户端连入也会过期。"""
+    now = time.monotonic() if now is None else now
+    for token, session in list(SESSIONS.items()):
+        if not session.addins and not session.phones and now - session.last_seen > Session.IDLE_TTL:
+            SESSIONS.pop(token, None)
+    if len(SESSIONS) > Session.MAX_SESSIONS:
+        idle = sorted(
+            (s for s in SESSIONS.values() if not s.addins and not s.phones),
+            key=lambda s: s.last_seen,
+        )
+        for session in idle[: len(SESSIONS) - Session.MAX_SESSIONS]:
+            SESSIONS.pop(session.token, None)
+
+
+def _mask(token: str) -> str:
+    """日志里不输出完整 token。"""
+    return (token[:3] + "…") if len(token) > 4 else "…"
+
+
+def _is_loopback(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1", "testclient")
+
+
+def _target_addins(session: Session) -> set[WebSocket]:
+    """扫码/表单/剪贴板等写入目标的加载项窗口集合。"""
+    if session.multi_window:
+        return set(session.addins)
+    active = session.active_addin
+    if active in session.addins:
+        return {active}
+    if session.addins:
+        session.active_addin = next(iter(session.addins))
+        return {session.active_addin}
+    return set()
+
+
+async def _publish_addin_state(session: Session) -> None:
+    """把多窗口设置与“当前窗口是否接收数据”同步给所有加载项窗口。"""
+    addins = list(session.addins)
+    for ws in addins:
+        await send_json(ws, {
+            "type": "addin_state",
+            "multi_window": session.multi_window,
+            "active": ws is session.active_addin,
+        })
 
 # 优雅停机（/shutdown -> 停 uvicorn 线程 -> 唤醒 main() 循环）
 SERVERS: list[Any] = []
@@ -119,26 +225,35 @@ async def broadcast(targets: set[WebSocket], message: dict[str, Any]) -> None:
 
 @app.get("/")
 async def index() -> JSONResponse:
+    _cleanup_sessions()
     ips = detect_lan_ips()
     return JSONResponse(
         {
             "service": "scan-relay",
-            "lan_ip": ips[0],
+            "lan_ip": ips[0] if ips else "127.0.0.1",
             "ips": ips,
             "port": PORT,
             "sessions": len(SESSIONS),
-            "pair": f"http://{ips[0]}:{PORT}/pair (POST 或由加载项调用 GET)",
+            "pair": f"http://127.0.0.1:{PORT}/pair (仅本机可调用；加载项走 https://localhost:{UI_PORT}/relay/pair)",
         }
     )
 
 
 @app.get("/pair")
-async def pair(reuse: str | None = Query(default=None)) -> JSONResponse:
-    """创建（或复用）一个配对会话，返回配对信息（含全部候选地址）。"""
+async def pair(request: Request, reuse: str | None = Query(default=None)) -> JSONResponse:
+    """创建（或复用）一个配对会话，返回配对信息（含全部候选地址）。
+
+    只允许本机（加载项/命令行）调用：服务监听 0.0.0.0 是给手机连 WebSocket 的，
+    不能让局域网里任何设备随意创建会话。
+    """
+    if not _is_loopback(request):
+        return JSONResponse({"ok": False, "error": "forbidden: loopback only"}, status_code=403)
+    _cleanup_sessions()
     token = reuse if (reuse and reuse in SESSIONS) else secrets.token_urlsafe(9)
     session = get_session(token)
+    session.last_seen = time.monotonic()
     ips = detect_lan_ips()
-    lan_ip = ips[0]
+    lan_ip = ips[0] if ips else "127.0.0.1"
     return JSONResponse(
         {
             "token": token,
@@ -167,30 +282,36 @@ async def healthz() -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-@app.get("/shutdown")
+@app.post("/shutdown")
 async def shutdown(request: Request) -> JSONResponse:
-    """停止服务。仅允许本机回环调用——服务本身监听 0.0.0.0（手机要连），
-    不能让局域网里任何设备都能把它停掉。桌面「停止 Scan-Relay 服务」快捷方式
-    与 scanrelay://stop 都走这里。"""
-    client = request.client.host if request.client else ""
-    if client not in ("127.0.0.1", "::1"):
+    """停止服务。仅允许本机回环 + 自定义请求头调用。
+
+    - 改 POST + 必须带 X-ScanRelay-Action 头：浏览器网页无法用图片/表单跨站
+      触发（带自定义头会触发 CORS 预检，被拦住），防止任意网页把服务停掉。
+    桌面「停止 Scan-Relay 服务」快捷方式、托盘与 scanrelay://stop 都走这里。
+    """
+    if not _is_loopback(request):
         return JSONResponse({"ok": False, "error": "forbidden: loopback only"}, status_code=403)
-    log.info("收到停止请求（来自 %s）", client)
+    if request.headers.get("x-scanrelay-action") != "1":
+        return JSONResponse({"ok": False, "error": "missing X-ScanRelay-Action header"}, status_code=403)
+    log.info("收到停止请求（来自 %s）", request.client.host if request.client else "?")
     threading.Thread(target=stop_servers, daemon=True).start()
     return JSONResponse({"ok": True, "stopping": True})
 
 
 @app.post("/inject")
 async def inject(request: Request) -> JSONResponse:
-    """把一段本机文本（典型场景：剪贴板内容）推给所有已连接的加载项。
+    """把一段本机文本（典型场景：剪贴板内容）推给目标加载项窗口。
 
     与 /shutdown 一样只允许回环地址调用：服务监听 0.0.0.0 是为了让手机接入，
-    但绝不能让局域网里任何设备都往你的表格里写东西。
+    但绝不能让局域网里任何设备都往你的表格里写东西。默认只投递给活动窗口，
+    开启「多窗口同时写入」后投递给该会话的全部窗口。
     托盘菜单「发送剪贴板到文档」走这里 —— 手机没连也能用，也不依赖配对 token。
     """
-    client = request.client.host if request.client else ""
-    if client not in ("127.0.0.1", "::1"):
+    if not _is_loopback(request):
         return JSONResponse({"ok": False, "error": "forbidden: loopback only"}, status_code=403)
+    if request.headers.get("x-scanrelay-action") != "1":
+        return JSONResponse({"ok": False, "error": "missing X-ScanRelay-Action header"}, status_code=403)
 
     try:
         body = await request.json()
@@ -212,7 +333,7 @@ async def inject(request: Request) -> JSONResponse:
         "ts": int(time.time() * 1000),
     }
     for session in list(SESSIONS.values()):
-        await broadcast(session.addins, message)
+        await broadcast(_target_addins(session), message)
     log.info("注入剪贴板文本（%d 字符）到 %d 个加载项", len(value), addins)
     return JSONResponse({"ok": True, "addins": addins, "chars": len(value)})
 
@@ -251,8 +372,8 @@ def create_ui_app() -> FastAPI:
 
     # /relay 前缀别名（与 webpack-dev-server 代理行为保持一致，加载项代码无需区分环境）
     @ui.get("/relay/pair")
-    async def relay_pair(reuse: str | None = Query(default=None)) -> JSONResponse:
-        return await pair(reuse)
+    async def relay_pair(request: Request, reuse: str | None = Query(default=None)) -> JSONResponse:
+        return await pair(request, reuse)
 
     @ui.get("/relay/version")
     async def relay_version() -> JSONResponse:
@@ -472,7 +593,7 @@ def main() -> None:
   手机接入地址     : ws://{lan_ip}:{PORT}/ws
   浏览器扫码测试页 : http://{lan_ip}:{PORT}/scan?token=<token>
   停止方式         : 任务栏托盘图标右键 →「退出」（也可 scanrelay://stop）
-  本机停止接口     : http://127.0.0.1:{PORT}/shutdown（仅回环地址可调用）
+  本机停止接口     : POST http://127.0.0.1:{PORT}/shutdown（仅回环 + X-ScanRelay-Action 头）
   运行日志         : %LOCALAPPDATA%\\Scan-Relay\\relay.log
 ============================================================"""
     print(banner, flush=True)  # stdout 重定向到文件时是块缓冲，不 flush 会让 banner 滞后很久
@@ -492,7 +613,7 @@ def main() -> None:
     servers = [
         uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning")),
         uvicorn.Server(uvicorn.Config(
-            create_ui_app(), host="0.0.0.0", port=UI_PORT,
+            create_ui_app(), host="127.0.0.1", port=UI_PORT,
             ssl_certfile=str(cert[0]), ssl_keyfile=str(cert[1]), log_level="warning",
         )),
     ]
@@ -526,11 +647,17 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(...), role: str = Query(
     if role not in ("phone", "addin"):
         await ws.close(code=4000, reason="role must be phone|addin")
         return
+    _cleanup_sessions()
     session = get_session(token)
+    session.last_seen = time.monotonic()
     await ws.accept()
     peers = session.phones if role == "phone" else session.addins
     peers.add(ws)
-    log.info("connect role=%s token=%s (phones=%d addins=%d)", role, token, len(session.phones), len(session.addins))
+    if role == "addin" and session.active_addin not in session.addins:
+        # 默认单窗口模式：第一个连入的窗口作为接收窗口
+        session.active_addin = ws
+    # 日志不打印完整 token
+    log.info("connect role=%s token=%s (phones=%d addins=%d)", role, _mask(token), len(session.phones), len(session.addins))
 
     if role == "phone":
         # 手机上线：通知加载项，并把当前配置推给手机
@@ -541,23 +668,43 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(...), role: str = Query(
         await send_json(ws, {"type": "peer_status", "phones": session.phone_count})
         if session.config:
             await send_json(ws, session.config)
+        await _publish_addin_state(session)
 
+    # 应用层心跳：服务端每 20 秒 ping，60 秒无任何回包则清理半开连接
+    last_seen = time.monotonic()
+
+    async def heartbeat() -> None:
+        while True:
+            await asyncio.sleep(20)
+            if time.monotonic() - last_seen > 60:
+                await ws.close(code=1001, reason="heartbeat timeout")
+                return
+            await send_json(ws, {"type": "ping", "ts": int(time.time() * 1000)})
+
+    hb_task = asyncio.create_task(heartbeat())
     try:
         while True:
             raw = await ws.receive_text()
+            last_seen = time.monotonic()
             try:
                 message = json.loads(raw)
             except json.JSONDecodeError:
                 await send_json(ws, {"type": "error", "message": "invalid json"})
                 continue
+            if not isinstance(message, dict):
+                continue
 
             mtype = message.get("type", "")
 
             if role == "phone":
-                # 手机 -> 加载项（扫码结果 / 表单提交）
-                if mtype in ("scan", "form_submit", "status"):
+                # 手机 -> 加载项（扫码结果 / 表单提交）；status 是纯在线状态，广播给所有加载项
+                if mtype in ("scan", "form_submit"):
+                    message.setdefault("ts", None)
+                    await broadcast(_target_addins(session), message)
+                elif mtype == "status":
                     message.setdefault("ts", None)
                     await broadcast(session.addins, message)
+                # pong（心跳回包）等其余消息只用于刷新 last_seen
             else:
                 # 加载项 -> 手机（表单配置、清空配置等）
                 if mtype == "form_config":
@@ -568,11 +715,31 @@ async def ws_endpoint(ws: WebSocket, token: str = Query(...), role: str = Query(
                     await broadcast(session.phones, {"type": "clear_config"})
                 elif mtype == "ping":
                     await send_json(ws, {"type": "pong"})
+                elif mtype == "window_settings":
+                    # 多窗口同时写入：默认关闭，只有当前活动窗口接收扫码数据
+                    session.multi_window = bool(message.get("multi_window", False))
+                    if session.active_addin not in session.addins:
+                        session.active_addin = next(iter(session.addins), None)
+                    await _publish_addin_state(session)
+                elif mtype == "claim_active":
+                    # 生成配对码/用户显式指定的窗口成为接收窗口
+                    session.active_addin = ws
+                    await _publish_addin_state(session)
     except WebSocketDisconnect:
         pass
     finally:
+        hb_task.cancel()
+        try:
+            await hb_task
+        except (asyncio.CancelledError, Exception):  # noqa: B014
+            pass
         peers.discard(ws)
-        log.info("disconnect role=%s token=%s (phones=%d)", role, token, len(session.phones))
+        if role == "addin" and session.active_addin is ws:
+            session.active_addin = next(iter(session.addins), None)
+            if session.addins:
+                await _publish_addin_state(session)
+        session.last_seen = time.monotonic()
+        log.info("disconnect role=%s token=%s (phones=%d)", role, _mask(token), len(session.phones))
         if role == "phone":
             await broadcast(session.addins, {"type": "peer_status", "phones": session.phone_count})
         # 会话空置则回收
@@ -619,6 +786,10 @@ ws.onopen = () => { statusEl.textContent = "已连接 ✓"; sendStatus("online")
 ws.onclose = () => { statusEl.textContent = "已断开"; };
 ws.onmessage = (ev) => {
   const m = JSON.parse(ev.data);
+  if (m.type === "ping") {
+    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "pong" }));
+    return;
+  }
   if (m.type === "form_config") log("[配置] 字段: " + m.fields.map(f => f.name).join(", "));
 };
 function log(line) {

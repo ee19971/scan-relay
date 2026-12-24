@@ -26,7 +26,11 @@ async def main() -> int:
     addin = await websockets.connect(f"{WS}?token={token}&role=addin")
     msg = json.loads(await addin.recv())
     assert msg == {"type": "peer_status", "phones": 0}, msg
-    print(f"[2] addin 连接 OK, 收到 {msg}")
+    # 新增：服务端会随后下发 addin_state（多窗口设置 / 是否活动窗口）
+    state_msg = json.loads(await addin.recv())
+    assert state_msg["type"] == "addin_state", state_msg
+    assert state_msg["multi_window"] is False and state_msg["active"] is True, state_msg
+    print(f"[2] addin 连接 OK, 收到 {msg} / {state_msg}")
 
     # 3. 手机连接 -> addin 应收到 phones=1 + 手机应收到最新配置(None 则不发)
     phone = await websockets.connect(f"{WS}?token={token}&role=phone")

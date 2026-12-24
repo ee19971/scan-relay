@@ -22,8 +22,10 @@ class _HidPairPageState extends State<HidPairPage> {
   bool _discoverable = false;
   bool _connected = false;
   bool _busy = false;
+  bool _polling = false;
   String _deviceName = '';
   Timer? _poll;
+  Timer? _discoverTimer;
 
   @override
   void initState() {
@@ -45,8 +47,14 @@ class _HidPairPageState extends State<HidPairPage> {
       _connected = active;
     });
     _poll = Timer.periodic(const Duration(milliseconds: 1500), (_) async {
-      final ok = await HidClient.isActive();
-      if (mounted && ok != _connected) setState(() => _connected = ok);
+      if (_polling) return; // 防重入：上一次查询还没返回就跳过
+      _polling = true;
+      try {
+        final ok = await HidClient.isActive();
+        if (mounted && ok != _connected) setState(() => _connected = ok);
+      } finally {
+        _polling = false;
+      }
     });
   }
 
@@ -88,7 +96,14 @@ class _HidPairPageState extends State<HidPairPage> {
 
   Future<bool> _makeDiscoverable() async {
     final ok = await HidClient.discoverable(seconds: 300);
-    if (ok) setState(() => _discoverable = true);
+    if (ok && mounted) {
+      setState(() => _discoverable = true);
+      // Android 的可被发现窗口只有 5 分钟，过期后界面状态要跟着复位
+      _discoverTimer?.cancel();
+      _discoverTimer = Timer(const Duration(seconds: 300), () {
+        if (mounted) setState(() => _discoverable = false);
+      });
+    }
     return ok;
   }
 
@@ -102,6 +117,7 @@ class _HidPairPageState extends State<HidPairPage> {
   @override
   void dispose() {
     _poll?.cancel();
+    _discoverTimer?.cancel();
     super.dispose();
   }
 

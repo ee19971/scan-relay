@@ -11,3 +11,5 @@ cryptography>=43
 pystray>=0.19
 pillow>=10
 winotify>=1.1
+# 可选：枚举物理网卡、过滤 Hyper-V/WSL 等虚拟网卡（见 relay.detect_lan_ips）
+psutil>=5.9

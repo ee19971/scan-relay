@@ -82,12 +82,14 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
   }
 
   Future<void> _connect() async {
-    setState(() => _connected = false);
+    _reconnectTimer?.cancel();
+    if (mounted) setState(() => _connected = false);
     final ok = await _client.connect(widget.wsUri!);
     if (!mounted) return;
     setState(() {
       _connected = ok;
-      _reconnectAttempts = 0;
+      // 只有连接成功才重置退避计数；失败时在 _scheduleReconnect 中递增
+      if (ok) _reconnectAttempts = 0;
     });
     if (!ok) _scheduleReconnect();
   }
@@ -96,8 +98,9 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
     if (!mounted) return;
     setState(() => _connected = false);
     _reconnectTimer?.cancel();
-    _reconnectAttempts = (_reconnectAttempts + 1).clamp(0, 6);
-    final delay = Duration(seconds: (1 << _reconnectAttempts).clamp(1, 30));
+    _reconnectAttempts = (_reconnectAttempts + 1).clamp(0, 5);
+    // 2s → 4s → 8s → 16s → 30s，避免断网时每 2 秒疯狂重试
+    final delay = Duration(seconds: (1 << _reconnectAttempts).clamp(2, 30));
     _reconnectTimer = Timer(delay, _connect);
   }
 
@@ -137,8 +140,6 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
         now.difference(_lastTime!) < const Duration(milliseconds: 1200)) {
       return; // 相同值 1.2 秒内去重
     }
-    _lastValue = value;
-    _lastTime = now;
     if (widget.hidMode) {
       // HID 键盘协议只能发送按键，中文等字符无对应键码 —— 只发送可打印 ASCII 部分
       final ascii = String.fromCharCodes(
@@ -152,7 +153,7 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
         );
         return;
       }
-      if (ascii.length != value.length) {
+      if (ascii.length != value.length && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已忽略中文等无法输入的字符，只发送了数字/字母部分')),
         );
@@ -160,7 +161,11 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
       final ok = await HidClient.typeText(ascii);
       if (!mounted) return;
       if (ok) {
-        setState(() => _sentCount++);
+        setState(() {
+          _lastValue = value;
+          _lastTime = now;
+          _sentCount++;
+        });
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
@@ -172,8 +177,24 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
       }
       return;
     }
-    _client.send({'type': 'scan', 'value': value, 'symbology': 'camera', 'ts': now.millisecondsSinceEpoch});
-    setState(() => _sentCount++);
+    final sent = _client.send({
+      'type': 'scan',
+      'value': value,
+      'symbology': 'camera',
+      'ts': now.millisecondsSinceEpoch,
+    });
+    if (!mounted) return;
+    if (sent) {
+      setState(() {
+        _lastValue = value;
+        _lastTime = now;
+        _sentCount++;
+      });
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未连接到电脑，本条未发送')),
+      );
+    }
   }
 
   void _onDetect(BarcodeCapture capture) {
@@ -196,11 +217,17 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
       }
       data[f.name] = v;
     }
-    _client.send({
+    final sent = _client.send({
       'type': 'form_submit',
       'fields': data,
       'ts': DateTime.now().millisecondsSinceEpoch,
     });
+    if (!sent) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('未连接到电脑，表单未提交')),
+      );
+      return;
+    }
     for (final c in _formInputs.values) {
       c.clear();
     }
@@ -533,6 +560,20 @@ class _ScanPageState extends State<ScanPage> with WidgetsBindingObserver {
       body: Column(
         children: [
           _buildChips(),
+          if (!widget.hidMode && !_connected && _client.lastError.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _client.lastError,
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.error,
+                  ),
+                ),
+              ),
+            ),
           Expanded(
             child: formFields == null
                 ? _buildScannerArea()

@@ -30,3 +30,6 @@ cryptography==50.0.2
 pystray==0.19.5
 pillow==13.0.0
 winotify==1.1.0
+
+# ---- 网卡探测（server/relay.py detect_lan_ips，可选依赖）----
+psutil==7.2.2

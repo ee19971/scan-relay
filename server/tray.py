@@ -95,7 +95,8 @@ def tray_log(message: str) -> None:
 
 
 # ---------------------------------------------------------------- 中转服务通信
-def _http(method: str, path: str, body: dict | None = None, timeout: float = 2.0):
+def _http(method: str, path: str, body: dict | None = None, timeout: float = 2.0,
+          headers: dict[str, str] | None = None):
     """回环直连。
 
     刻意不用 urllib：它会读 IE 代理设置，一旦用户配了代理，
@@ -104,11 +105,11 @@ def _http(method: str, path: str, body: dict | None = None, timeout: float = 2.0
     conn = HTTPConnection(RELAY_HOST, RELAY_PORT, timeout=timeout)
     try:
         data = None
-        headers = {}
+        hdrs = dict(headers or {})
         if body is not None:
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
-            headers["Content-Type"] = "application/json; charset=utf-8"
-        conn.request(method, path, body=data, headers=headers)
+            hdrs["Content-Type"] = "application/json; charset=utf-8"
+        conn.request(method, path, body=data, headers=hdrs)
         resp = conn.getresponse()
         return resp.status, resp.read().decode("utf-8", "replace")
     finally:
@@ -226,7 +227,10 @@ def stop_relay() -> bool:
         return True
 
     try:
-        status, _ = _http("GET", "/shutdown", timeout=3.0)
+        status, _ = _http(
+            "POST", "/shutdown", timeout=3.0,
+            headers={"X-ScanRelay-Action": "1"},
+        )
         if status != 200:
             raise RuntimeError(f"HTTP {status}")
         tray_log("已发出优雅停止请求")
@@ -328,7 +332,10 @@ def send_clipboard() -> str:
         return "中转服务未运行，先启动服务"
 
     try:
-        status, raw = _http("POST", "/inject", body={"value": text}, timeout=5.0)
+        status, raw = _http(
+            "POST", "/inject", body={"value": text}, timeout=5.0,
+            headers={"X-ScanRelay-Action": "1"},
+        )
     except Exception as exc:  # noqa: BLE001
         tray_log(f"注入剪贴板失败: {exc!r}")
         return f"发送失败：{exc!r}"
@@ -354,6 +361,39 @@ def send_clipboard() -> str:
 
 # ---------------------------------------------------------------- 单实例
 _mutex_handle = None
+
+
+def fix_firewall_rule() -> str:
+    """请求管理员权限添加 Windows 防火墙入站规则，放行 TCP 8765（所有网络配置）。
+
+    之前安装版只勾选了「公用」网络，切到专用 WLAN 后手机就连不上——这里通过
+    UAC 提权执行 netsh，先删旧同名规则再添加 profile=any 的新规则。
+    """
+    if os.name != "nt":
+        return "仅支持 Windows"
+    rule = "Scan-Relay TCP 8765"
+    ps = (
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "
+        f"\"netsh advfirewall firewall delete rule name='{rule}' | Out-Null; "
+        f"netsh advfirewall firewall add rule name='{rule}' dir=in action=allow "
+        "protocol=TCP localport=8765 profile=any enable=yes\""
+    )
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+        ret = shell32.ShellExecuteW(None, "runas", "powershell.exe", ps, None, 0)
+        if ret is not None and int(ret) > 32:
+            tray_log("已发起防火墙修复（管理员权限）")
+            return "已请求管理员权限放行 TCP 8765，请在弹窗中点「是」"
+        tray_log(f"防火墙修复未启动（ShellExecute 返回 {ret}）")
+        return "无法请求管理员权限（已取消 UAC 或当前账户无权限）"
+    except Exception as exc:  # noqa: BLE001
+        tray_log(f"防火墙修复失败: {exc!r}")
+        return f"防火墙修复失败: {exc!r}"
 
 
 def acquire_singleton() -> bool:
@@ -552,6 +592,18 @@ def run_tray() -> int:
         if not opened:
             tray_log("日志还不存在（服务尚未产生输出）")
 
+    def on_firewall(icon, item):
+        # UAC 弹窗与等待都放后台线程，别卡住托盘消息循环
+        def worker():
+            result = fix_firewall_rule()
+            tray_log(result)
+            try:
+                icon.notify(result, "Scan-Relay 防火墙")
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def on_quit(icon, item):
         def worker():
             tray_log("收到退出请求，正在停止中转服务…")
@@ -572,6 +624,7 @@ def run_tray() -> int:
         pystray.MenuItem("发送剪贴板到文档", on_clipboard),
         # 写成「启动/重启」而不是「重启」：服务没起来时走同一入口也能拉起来
         pystray.MenuItem("启动/重启中转服务", on_restart),
+        pystray.MenuItem("修复防火墙（允许手机连接）", on_firewall),
         pystray.MenuItem("查看日志", on_log),
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("退出", on_quit),
